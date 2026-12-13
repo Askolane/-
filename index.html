@@ -159,7 +159,7 @@ dialog select{min-height:44px;font-size:16px;border:1px solid var(--line);border
 <h3>마이크</h3>
 <div class="row"><label class="f">민감도 <input type="range" id="oSens" min="0" max="100" step="5"> <span id="oSensV"></span></label></div>
 <div class="row"><label class="f">지연 보정 <input type="range" id="oLat" min="0" max="300" step="10"> <span id="oLatV"></span></label></div>
-<p class="s">마이크를 켜고 아무 건반이나 쳐봐. 건반 위에 초록 점이 뜨면 들린 거야. 친 음 말고 옥타브 위 음까지 같이 뜨면 민감도를 낮춰.</p>
+<p class="s">마이크를 켜고 아무 건반이나 쳐봐. 건반 위에 초록 점이 뜨면 들린 거야. 친 음 말고 다른 음까지 자꾸 뜨면 민감도를 낮추고, 쳐도 잘 안 뜨면 올려.</p>
 <div class="row"><button id="bMicTest">마이크 켜기</button><span id="micLv" class="s"></span></div>
 <h3>보기</h3>
 <div class="row"><label class="f">메트로놈 <select id="oMetro"><option value="countin">카운트만</option><option value="always">계속</option><option value="off">끄기</option></select></label></div>
@@ -261,6 +261,77 @@ function parseMidi(buf,fname){
   tracks.forEach((ns,i)=>ns.forEach(n=>{n.h=tracks.length>=2?(i===0?'R':i===1?'L':(n.m>=60?'R':'L')):(n.m>=60?'R':'L');all.push(n)}));
   return makeScore({title:(fname||'MIDI').replace(/\.[^.]+$/,''),bpm:tempo?60e6/tempo:120,beats:beats||4,notes:all});
 }
+// Polyphonic piano detector: long-window harmonic analysis + short-window onset gate
+function makeDetector(sr,fft){
+  const N=fft/2,bh=sr/fft,iLo=Math.max(2,Math.floor(45/bh)),iHi=Math.min(N-2,Math.floor(8000/bh));
+  const F=[];for(let m=0;m<128;m++)F[m]=440*2**((m-69)/12);
+  const M0=33,M1=101,H=8,W=[0];for(let h=1;h<=H;h++)W.push(1/h**0.6);
+  const K=8,hist=Array.from({length:K},()=>new Float32Array(128).fill(-99));
+  let ring=0,noise=null,lastG=-1e9,sPrev=[];const nHist=[];
+  const lastOn=new Float64Array(128).fill(-1e9),env=new Float32Array(128).fill(-99),runB=new Float32Array(128).fill(-99),
+    rn=new Int16Array(128),gap=new Int16Array(128).fill(99),prev=new Float32Array(128).fill(-99),gSnap=new Float32Array(128).fill(-99);
+  const gUsed=new Set();
+  const st={level:0,flux:0,notes:[],lastG:-1e9};
+  function run(db,now,sens,sdb){
+    const CONF=2,gate=16-sens*.08,fthr=.34-sens*.002,rise=7-sens*.04,rs2=2;
+    let E=0,mx=-999;
+    for(let i=iLo;i<=iHi;i++){const v=db[i];if(v>mx)mx=v;E+=10**(v/10)}
+    const Edb=10*Math.log10(E+1e-30);
+    if(Edb>-150)noise=noise===null?Edb:Math.min(Edb,noise+.04);
+    // onset strength from the short window
+    let fl=0;
+    if(sdb){
+      const n2=sdb.length,b2=sr/(n2*2),hi2=Math.min(n2-1,Math.floor(8000/b2)),sm=new Float32Array(n2);let tot=0;
+      for(let i=2;i<hi2;i++){const a=10**(sdb[i]/20);sm[i]=a;tot+=a*a}
+      const o=sPrev.length>=2?sPrev[sPrev.length-2]:null;
+      if(o){for(let i=2;i<hi2;i++){const d=sm[i]-o[i];if(d>0)fl+=d*d}fl/=tot+1e-30}
+      sPrev.push(sm);if(sPrev.length>3)sPrev.shift();
+    }
+    const loud=noise!==null&&Edb>noise+gate;
+    if(loud&&fl>fthr&&now-lastG>60){lastG=now;gSnap.set(hist[(ring-1+K*4)%K]);gUsed.clear()}
+    st.level=Edb-noise;st.flux=fl;
+    const cur=hist[ring%K];cur.fill(-99);const out=[],ons=[];
+    if(loud){
+      const tmp=[];for(let i=iLo;i<=iHi;i+=3)tmp.push(db[i]);tmp.sort((x,y)=>x-y);
+      const pf=[],pa=[],fl0=Math.max(mx-50,tmp[tmp.length>>1]+15);
+      for(let i=iLo+1;i<iHi;i++){const b=db[i];if(b<fl0)continue;const a=db[i-1],c=db[i+1];
+        if(b>a&&b>=c){const d=a-2*b+c,p=d<0?.5*(a-c)/d:0;pf.push((i+p)*bh);pa.push(10**((b-.25*(a-c)*p)/20))}}
+      const np=pf.length;
+      const near=f=>{const tol=Math.max(f*.028,bh*1.5);let lo=0,hi=np;while(lo<hi){const md=(lo+hi)>>1;if(pf[md]<f-tol)lo=md+1;else hi=md}
+        let best=-1,ba=0;for(let k=lo;k<np&&pf[k]<=f+tol;k++)if(pa[k]>ba){ba=pa[k];best=k}return best};
+      const idx=[];for(let m=M0;m<=M1;m++){const a=new Int32Array(H+1).fill(-1);for(let h=1;h<=H;h++){const f=F[m]*h;if(f>8000)break;a[h]=near(f)}idx[m]=a}
+      const ra=pa.slice();let first=0;
+      for(let it=0;it<6;it++){
+        let bm=-1,bs=0;
+        for(let m=M0;m<=M1;m++){const ix=idx[m],g=h=>ix[h]>=0?ra[ix[h]]:0;
+          let s=0,cnt=0;for(let h=1;h<=H;h++){const v=g(h);if(v>0){s+=W[h]*v;if(h<=5&&v>.02*first)cnt++}}
+          if(g(1)+g(3)+g(5)<.3*(g(2)+g(4)+g(6)))continue;
+          if(g(1)+g(2)<.15*s)continue;
+          if(cnt<(F[m]<1300?2:1))continue;
+          if(s>bs){bs=s;bm=m}}
+        if(bm<0)break;if(!first)first=bs;
+        if(bs<.18*first)break;
+        const ix=idx[bm],a=[];for(let h=0;h<=H+1;h++)a.push(h>=1&&h<=H&&ix[h]>=0?ra[ix[h]]:0);
+        for(let h=1;h<=H;h++){if(ix[h]<0)continue;const sm=(a[h-1]*(h>1)+a[h]+a[h+1])/((h>1)+2);ra[ix[h]]=Math.max(0,ra[ix[h]]-(a[h]<=1.6*sm?a[h]:1.6*sm))}
+        const sdb2=20*Math.log10(bs);cur[bm]=sdb2;out.push({m:bm,s:sdb2,r:bs/first});
+      }
+    }
+    for(let m=M0;m<=M1;m++){
+      const d=cur[m];
+      if(d>-90){
+        if(gap[m]>3){rn[m]=0;runB[m]=env[m]}
+        gap[m]=0;rn[m]++;
+        const o=()=>out.find(x=>x.m===m);
+        if(rn[m]===CONF&&now-lastG<130&&now-lastOn[m]>150&&Math.min(d,prev[m]>-90?prev[m]:d)-runB[m]>=rise){lastOn[m]=now;ons.push(o())}
+        else if(rn[m]>CONF&&now-lastG>25&&now-lastG<140&&!gUsed.has(m)&&gSnap[m]>-90&&d-gSnap[m]>=rs2&&now-lastOn[m]>110){gUsed.add(m);lastOn[m]=now;ons.push(o())}
+        env[m]=Math.max(d,env[m]-1);
+      }else{gap[m]++;env[m]=Math.max(-99,env[m]-2.5)}
+      prev[m]=d;
+    }
+    st.notes=out;st.lastG=lastG;ring++;return ons;
+  }
+  return{run,st};
+}
 //</pure>
 
 function parseMusicXML(text,fname){
@@ -350,8 +421,9 @@ const $=s=>document.querySelector(s);
 const BLACK=[0,1,0,1,0,0,1,0,1,0,1,0];
 const GC={ok:'#4fb3a5',early:'#e0a83a',late:'#e0a83a',miss:'#5a5954'};
 const ls={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-const DEF={naming:'do',flats:false,oct:false,tempo:100,mode:'wait',hand:'both',input:'mic',sens:55,lat:90,metro:'countin',zoom:1,loopOn:false,loopA:1,loopB:4};
+const DEF={naming:'do',flats:false,oct:false,tempo:100,mode:'wait',hand:'both',input:'mic',sens:55,lat:50,metro:'countin',zoom:1,loopOn:false,loopA:1,loopB:4};
 const S=Object.assign({},DEF,ls.get('pp.set',{}));
+if(!S.v2){S.lat=50;S.sens=55;S.v2=1}
 const saveS=()=>ls.set('pp.set',S);
 let score=null,view=0,viewTarget=0,sel=null,dirty=true;
 const G={state:'idle',steps:[],si:0,stats:{ok:0,early:0,late:0,miss:0,wrong:0},barErr:{},loops:0,clicks:[]};
@@ -395,46 +467,59 @@ function click(perfT,acc){
 
 // ---------- mic ----------
 const MICERR='마이크를 못 켰어. Claude 앱 안 화면에서는 마이크가 막혀 있어 — 이 페이지를 https 웹 주소(GitHub Pages 등)에 올려서 브라우저로 열어줘.';
-const mic={on:false,live:[],last:new Float64Array(128),hist:[],ring:0,lt:0,lvl:-99};
-const thrDb=()=>38-S.sens*.28, riseDb=()=>10-S.sens*.05;
+const mic={on:false,live:[],lt:0,det:null,gq:[],lastG:-1e9};
+function micWhy(e){
+  const n=(e&&e.name)||'',ua=navigator.userAgent;
+  const inApp=/KAKAOTALK|NAVER|Instagram|FBAN|FBAV|Line\/|GitHub|; wv\)/i.test(ua);
+  let framed=false;try{framed=window.self!==window.top}catch(x){framed=true}
+  if(framed)return MICERR;
+  if(location.protocol!=='https:'||!window.isSecureContext)return '주소가 https가 아니라서 마이크를 못 써. 내려받은 파일을 바로 연 거면 안 되고, https://아이디.github.io/... 주소로 열어줘.';
+  if(inApp)return '앱 안 브라우저(카톡·깃허브 앱 등)는 마이크를 막아. 주소를 복사해서 크롬이나 사파리에서 열어줘.';
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)return '이 브라우저는 마이크 기능이 없어. 크롬이나 사파리 최신 버전으로 열어줘.';
+  if(n==='NotAllowedError'||n==='SecurityError')return '마이크 권한이 거부돼 있어. 주소창 왼쪽 자물쇠(사파리는 aA) → 권한/웹사이트 설정 → 마이크를 허용으로 바꾸고 새로고침해줘. 폰 설정에서 브라우저 앱 자체의 마이크 권한도 켜져 있어야 해.';
+  if(n==='NotReadableError'||n==='AbortError')return '다른 앱이 마이크를 붙잡고 있어. 통화·녹음·Claude 음성 대화를 완전히 끄고 다시 눌러줘.';
+  if(n==='NotFoundError')return '폰에서 마이크를 못 찾았어. 블루투스 이어폰이 연결돼 있으면 끊고 다시 해줘.';
+  return '마이크 오류('+n+'): '+((e&&e.message)||'');
+}
 async function micOn(){
   if(mic.on)return true;
-  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast(MICERR);return false}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast(micWhy(null));return false}
   try{
     const c=ctx();
-    const s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-    const an=c.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0;an.minDecibels=-130;an.maxDecibels=0;
-    c.createMediaStreamSource(s).connect(an);
-    mic.an=an;mic.buf=new Float32Array(an.frequencyBinCount);
-    mic.hist=Array.from({length:8},()=>new Float32Array(128).fill(-99));
+    let s;
+    try{s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
+    catch(e1){if(e1&&(e1.name==='OverconstrainedError'||e1.name==='TypeError'))s=await navigator.mediaDevices.getUserMedia({audio:true});else throw e1}
+    if(c.state!=='running')await c.resume();
+    const an=c.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0;
+    const as=c.createAnalyser();as.fftSize=1024;as.smoothingTimeConstant=0;
+    const src=c.createMediaStreamSource(s);src.connect(an);src.connect(as);
+    mic.src=src;mic.an=an;mic.as=as;mic.buf=new Float32Array(an.frequencyBinCount);mic.sbuf=new Float32Array(as.frequencyBinCount);
+    mic.det=makeDetector(c.sampleRate,8192);
     mic.on=true;inSt();return true;
-  }catch(e){toast(MICERR);return false}
+  }catch(e){toast(micWhy(e));return false}
 }
-const HW=[1,.85,.65,.5,.4];
 function micTick(now){
   if(now-mic.lt<14)return;mic.lt=now;
-  const b=mic.buf,N=b.length,sr=ac.sampleRate,bh=sr/mic.an.fftSize;
-  mic.an.getFloatFrequencyData(b);
-  const lo=Math.max(2,Math.floor(60/bh)),hi=Math.min(N-2,Math.floor(4000/bh)),tmp=[];
-  for(let i=lo;i<hi;i+=4)tmp.push(b[i]);tmp.sort((x,y)=>x-y);const fl=tmp[tmp.length>>1];
-  const pk=f=>{const i=Math.round(f/bh);if(i<1||i>=N-1)return 0;return 10**(Math.max(b[i-1],b[i],b[i+1])/20)};
-  const cur=mic.hist[mic.ring%8],p=[0,0,0,0,0];let top=-99;
-  for(let m=28;m<=104;m++){
-    const f=440*2**((m-69)/12);let s=0;
-    for(let h=0;h<5;h++){p[h]=f*(h+1)<sr*.45?pk(f*(h+1)):0;s+=p[h]*HW[h]}
-    let db=20*Math.log10(s+1e-12)-fl;
-    if(p[1]>0&&Math.max(p[0],p[2])<.2*p[1])db-=15;
-    cur[m]=db;if(db>top)top=db;
+  const b=mic.buf,sb=mic.sbuf;mic.an.getFloatFrequencyData(b);mic.as.getFloatFrequencyData(sb);
+  for(let i=0;i<b.length;i++)if(!(b[i]>-200))b[i]=-200;
+  for(let i=0;i<sb.length;i++)if(!(sb[i]>-200))sb[i]=-200;
+  const st=mic.det.st,ons=mic.det.run(b,now,S.sens,sb);
+  mic.live=st.notes.filter(n=>n.r>=.25).map(n=>n.m);
+  if(st.lastG!==mic.lastG){mic.lastG=st.lastG;mic.gq.push({t:st.lastG,used:new Set()})}
+  mic.gq=mic.gq.filter(g=>now-g.t<220);
+  for(const o of ons)onset(o.m,st.lastG,o.r,false);
+  if(mic.gq.length)lenient(st.notes);
+}
+// any fresh attack while an expected note is sounding counts (catches repeated notes)
+function lenient(notes){
+  const ok=new Set(notes.filter(n=>n.r>=.2).map(n=>n.m));
+  if(G.state==='wait'){
+    const st=G.steps[G.si],g=mic.gq[mic.gq.length-1];if(!st||g.t<G.stepT-10)return;
+    for(const m of [...st.ms])if(!st.got.has(m)&&ok.has(m)){accept(st,m);if(G.steps[G.si]!==st)return}
+  }else if(G.state==='timing'){
+    for(const g of mic.gq){const t=g.t-S.lat;
+      for(const p of G.pend){if(p.n.g||!ok.has(p.n.m)||g.used.has(p.n.m))continue;const dt=t-p.T;if(dt<-EARLY||dt>LATE)continue;g.used.add(p.n.m);judge(p,dt)}}
   }
-  mic.lvl=top;
-  const thr=thrDb(),rise=riseDb();mic.live=[];
-  for(let m=29;m<=103;m++){
-    const v=cur[m];if(v<thr||v<cur[m-1]||v<cur[m+1])continue;
-    mic.live.push(m);
-    let mn=99;for(let k=2;k<=5;k++)mn=Math.min(mn,mic.hist[(mic.ring-k+80)%8][m]);
-    if(v-mn>=rise&&now-mic.last[m]>110){mic.last[m]=now;onset(m,now,v,false)}
-  }
-  mic.ring++;
 }
 
 // ---------- midi ----------
@@ -480,7 +565,7 @@ async function start(){
   resetStats();
   if(S.mode==='wait'){
     buildSteps();if(!G.steps.length)return toast('이 구간이나 손에는 칠 음이 없어');
-    G.si=0;G.state='wait';G.t0=performance.now();G.lastAdv=0;viewTarget=G.steps[0].t;
+    G.si=0;G.state='wait';G.t0=G.stepT=performance.now();G.lastAdv=0;viewTarget=G.steps[0].t;
   }else beginTiming();
   ui();
 }
@@ -507,22 +592,21 @@ function onset(m,t,str,mid){
   else if(G.state==='timing')onTiming(m,t,mid,str);
   else if(G.state==='idle')flash(m,'#4fb3a5');
 }
+function accept(st,m){
+  if(st.got.has(m))return;st.got.add(m);for(const n of st.notes)if(n.m===m&&!n.g){n.g='ok';G.stats.ok++}
+  if(st.got.size>=st.ms.size)advance();stats();
+}
 function onWait(m,mid,str){
   const st=G.steps[G.si];if(!st)return;
-  if(st.ms.has(m)){
-    if(!st.got.has(m)){st.got.add(m);for(const n of st.notes)if(n.m===m&&!n.g){n.g='ok';G.stats.ok++}}
-    if(st.got.size>=st.ms.size)advance();
-  }else{
-    if(!mid){
-      if(str<thrDb()+6||ghostOf(m,st.ms))return;
-      const pv=G.steps[G.si-1];if(pv&&performance.now()-G.lastAdv<600&&(pv.ms.has(m)||ghostOf(m,pv.ms)))return;
-    }
-    if(st.wr.has(m))return;st.wr.add(m);G.stats.wrong++;barE(st.t);flash(m,'#e0a83a');
+  if(st.ms.has(m))return accept(st,m);
+  if(!mid){
+    if(str<.5||ghostOf(m,st.ms))return;
+    const pv=G.steps[G.si-1];if(pv&&performance.now()-G.lastAdv<600&&(pv.ms.has(m)||ghostOf(m,pv.ms)))return;
   }
-  stats();
+  if(st.wr.has(m))return;st.wr.add(m);G.stats.wrong++;barE(st.t);flash(m,'#e0a83a');stats();
 }
 function advance(){
-  G.si++;G.lastAdv=performance.now();
+  G.si++;G.lastAdv=G.stepT=performance.now();
   if(G.si>=G.steps.length){
     if(S.loopOn){G.loops++;resetGrades(true);G.steps.forEach(s=>{s.got.clear();s.wr.clear()});G.si=0;toast(`${G.loops}번 돌았어. 계속 이어서!`)}
     else return finish();
@@ -530,14 +614,15 @@ function advance(){
   viewTarget=G.steps[G.si].t;
 }
 const EARLY=220,LATE=260,OKW=95;
+function judge(p,dt){const g=Math.abs(dt)<=OKW?'ok':dt<0?'early':'late';p.n.g=g;G.stats[g]++;if(g!=='ok')barE(p.n.t);stats()}
 function onTiming(m,raw,mid,str){
   const t=raw-(mid?0:S.lat);if(t<G.t0-300)return;
   let best=null,bd=1e9;
   for(const p of G.pend){if(p.n.g||p.n.m!==m)continue;const dt=t-p.T;if(dt<-EARLY||dt>LATE)continue;if(Math.abs(dt)<Math.abs(bd)){best=p;bd=dt}}
-  if(best){const g=Math.abs(bd)<=OKW?'ok':bd<0?'early':'late';best.n.g=g;G.stats[g]++;if(g!=='ok')barE(best.n.t)}
+  if(best)judge(best,bd);
   else{
     if(!mid){
-      if(str<thrDb()+6)return;
+      if(str<.5)return;
       if(G.clicks.some(c=>raw-c>-20&&raw-c<220))return;
       for(const p of G.pend)if(Math.abs(t-p.T)<350&&(p.n.m===m||ghostOf(m,[p.n.m])))return;
     }
@@ -681,7 +766,7 @@ $('#eX').onclick=()=>{sel=null;showEdit();dirty=true};
 
 // ---------- ui ----------
 let tt=0;
-function toast(msg){const t=$('#toast');t.textContent=msg;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,msg.length>40?6500:3500)}
+function toast(msg){const t=$('#toast');t.textContent=msg;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,msg.length>40?11000:3500)}
 function segs(){
   for(const[id,k]of[['#sMode','mode'],['#sHand','hand'],['#sIn','input']])
     for(const b of document.querySelectorAll(id+' button'))b.setAttribute('aria-pressed',String(S[k]===b.dataset.v));
@@ -743,7 +828,7 @@ $('#oLat').oninput=e=>{S.lat=+e.target.value;saveS();setUI()};
 $('#oMetro').onchange=e=>{S.metro=e.target.value;saveS()};
 $('#oZoom').oninput=e=>{S.zoom=+e.target.value;saveS();dirty=true};
 $('#bMicTest').onclick=async()=>{S.input='mic';saveS();await micOn();setUI();ui()};
-setInterval(()=>{if(dSet.open&&mic.on)$('#micLv').textContent=`가장 센 소리 ${Math.round(mic.lvl)}dB · 기준 ${Math.round(thrDb())}dB`},250);
+setInterval(()=>{if(dSet.open&&mic.on&&mic.det)$('#micLv').textContent=`소리 크기 ${Math.max(0,Math.round(mic.det.st.level))}dB · 들리는 음 ${mic.live.map(m=>nameOf(m,null)).join(' ')||'없음'}`},250);
 
 // library / import
 const dImp=$('#dImp');
